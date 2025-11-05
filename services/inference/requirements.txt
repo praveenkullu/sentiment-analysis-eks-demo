@@ -1,0 +1,6 @@
+grpcio==1.65.5
+grpcio-tools==1.65.5
+protobuf==5.28.0
+transformers==4.45.1
+torch==2.4.1
+prometheus-client==0.21.0

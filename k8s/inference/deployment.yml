@@ -1,0 +1,111 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: inference
+  labels:
+    app: inference
+    component: ml
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: inference
+  template:
+    metadata:
+      labels:
+        app: inference
+        component: ml
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8000"
+        prometheus.io/path: "/metrics"
+    spec:
+      containers:
+      - name: inference
+        image: ${ECR_REGISTRY}/sentiment-inference:${IMAGE_TAG}
+        imagePullPolicy: Always
+        ports:
+        - containerPort: 50051
+          name: grpc
+        - containerPort: 8000
+          name: metrics
+        env:
+        - name: SERVICE_PORT
+          value: "50051"
+        - name: METRICS_PORT
+          value: "8000"
+        - name: USE_FP16
+          value: "true"
+        - name: MAX_WORKERS
+          value: "10"
+        - name: MODEL_PATH
+          value: "./distilbert-base-uncased-finetuned-sst-2-english/"
+        resources:
+          requests:
+            cpu: "1000m"
+            memory: "2Gi"
+          limits:
+            cpu: "2000m"
+            memory: "4Gi"
+        livenessProbe:
+          exec:
+            command:
+            - python
+            - -c
+            - |
+              import grpc
+              import inference_pb2_grpc as pb2_grpc
+              import inference_pb2 as pb2
+              channel = grpc.insecure_channel('localhost:50051')
+              stub = pb2_grpc.InferenceStub(channel)
+              response = stub.HealthCheck(pb2.HealthCheckRequest(), timeout=5)
+              exit(0 if response.status == 'SERVING' else 1)
+          initialDelaySeconds: 60
+          periodSeconds: 30
+          timeoutSeconds: 10
+          failureThreshold: 3
+        readinessProbe:
+          exec:
+            command:
+            - python
+            - -c
+            - |
+              import grpc
+              import inference_pb2_grpc as pb2_grpc
+              import inference_pb2 as pb2
+              channel = grpc.insecure_channel('localhost:50051')
+              stub = pb2_grpc.InferenceStub(channel)
+              response = stub.HealthCheck(pb2.HealthCheckRequest(), timeout=5)
+              exit(0 if response.status == 'SERVING' else 1)
+          initialDelaySeconds: 30
+          periodSeconds: 10
+          timeoutSeconds: 10
+          failureThreshold: 3
+        # Optional: Mount model from persistent volume or EFS
+        # volumeMounts:
+        # - name: model-storage
+        #   mountPath: /app/distilbert-base-uncased-finetuned-sst-2-english
+        #   readOnly: true
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm:
+              labelSelector:
+                matchExpressions:
+                - key: app
+                  operator: In
+                  values:
+                  - inference
+              topologyKey: kubernetes.io/hostname
+      # Optional: Use node selector for GPU nodes
+      # nodeSelector:
+      #   node.kubernetes.io/instance-type: g4dn.xlarge
+      # tolerations:
+      # - key: nvidia.com/gpu
+      #   operator: Exists
+      #   effect: NoSchedule
+      # volumes:
+      # - name: model-storage
+      #   persistentVolumeClaim:
+      #     claimName: model-pvc

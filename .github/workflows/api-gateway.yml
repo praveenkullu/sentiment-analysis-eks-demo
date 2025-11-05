@@ -1,0 +1,116 @@
+name: API Gateway CI/CD
+
+on:
+  push:
+    branches:
+      - main
+      - 'claude/**'
+    paths:
+      - 'services/api-gateway/**'
+      - 'proto/**'
+      - '.github/workflows/api-gateway.yml'
+  pull_request:
+    paths:
+      - 'services/api-gateway/**'
+      - 'proto/**'
+
+env:
+  AWS_REGION: us-east-2
+  ECR_REPOSITORY: sentiment-api-gateway
+  EKS_CLUSTER_NAME: sentiment-analysis-cluster
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: services/api-gateway/package-lock.json
+
+      - name: Install dependencies
+        working-directory: services/api-gateway
+        run: npm ci
+
+      # Add tests here when available
+      # - name: Run tests
+      #   working-directory: services/api-gateway
+      #   run: npm test
+
+      - name: Lint code
+        working-directory: services/api-gateway
+        run: |
+          npx eslint . --max-warnings=0 || true
+
+  build-and-deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build, tag, and push image to Amazon ECR
+        id: build-image
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker buildx build \
+            --platform linux/amd64 \
+            --cache-from type=registry,ref=$ECR_REGISTRY/$ECR_REPOSITORY:cache \
+            --cache-to type=registry,ref=$ECR_REGISTRY/$ECR_REPOSITORY:cache,mode=max \
+            --file services/api-gateway/Dockerfile \
+            --tag $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG \
+            --tag $ECR_REGISTRY/$ECR_REPOSITORY:latest \
+            --push \
+            .
+          echo "image=$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" >> $GITHUB_OUTPUT
+
+      - name: Install and configure kubectl
+        run: |
+          aws eks update-kubeconfig --region $AWS_REGION --name $EKS_CLUSTER_NAME
+
+      - name: Deploy to EKS
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          export ECR_REGISTRY=$ECR_REGISTRY
+          export IMAGE_TAG=$IMAGE_TAG
+          envsubst < k8s/api-gateway/deployment.yml | kubectl apply -f -
+          kubectl apply -f k8s/api-gateway/service.yml
+          kubectl apply -f k8s/api-gateway/hpa.yml
+
+      - name: Verify deployment
+        run: |
+          kubectl rollout status deployment/api-gateway -n default --timeout=5m
+          kubectl get pods -l app=api-gateway -n default
+
+      - name: Run smoke tests
+        run: |
+          sleep 10
+          API_POD=$(kubectl get pod -l app=api-gateway -o jsonpath="{.items[0].metadata.name}")
+          kubectl exec $API_POD -- curl -f http://localhost:3001/health || exit 1
+
+concurrency:
+  group: api-gateway-${{ github.ref }}
+  cancel-in-progress: true

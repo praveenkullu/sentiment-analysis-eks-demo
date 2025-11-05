@@ -1,0 +1,48 @@
+name: Deploy All Services
+
+on:
+  workflow_dispatch:  # Manual trigger
+  push:
+    branches:
+      - main
+    paths:
+      - 'k8s/shared/**'
+
+env:
+  AWS_REGION: us-east-2
+  EKS_CLUSTER_NAME: sentiment-analysis-cluster
+
+jobs:
+  deploy-infrastructure:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Install and configure kubectl
+        run: |
+          aws eks update-kubeconfig --region $AWS_REGION --name $EKS_CLUSTER_NAME
+
+      - name: Create namespace
+        run: |
+          kubectl apply -f k8s/shared/namespace.yml
+
+      - name: Deploy shared resources
+        run: |
+          kubectl apply -f k8s/shared/ingress.yml
+
+  trigger-service-deployments:
+    needs: deploy-infrastructure
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger all service workflows
+        run: |
+          echo "Infrastructure deployed. Individual services will be deployed by their respective workflows."
+          echo "Use workflow_dispatch to manually trigger specific service deployments if needed."

@@ -1,0 +1,69 @@
+name: Monitoring Stack CI/CD
+
+on:
+  push:
+    branches:
+      - main
+      - 'claude/**'
+    paths:
+      - 'services/monitoring/**'
+      - 'k8s/monitoring/**'
+      - '.github/workflows/monitoring.yml'
+  pull_request:
+    paths:
+      - 'services/monitoring/**'
+      - 'k8s/monitoring/**'
+
+env:
+  AWS_REGION: us-east-2
+  EKS_CLUSTER_NAME: sentiment-analysis-cluster
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Install and configure kubectl
+        run: |
+          aws eks update-kubeconfig --region $AWS_REGION --name $EKS_CLUSTER_NAME
+
+      - name: Deploy Prometheus
+        run: |
+          kubectl apply -f k8s/monitoring/prometheus-rbac.yml
+          kubectl apply -f k8s/monitoring/prometheus-configmap.yml
+          kubectl apply -f k8s/monitoring/prometheus-pvc.yml
+          kubectl apply -f k8s/monitoring/prometheus-deployment.yml
+          kubectl apply -f k8s/monitoring/prometheus-service.yml
+
+      - name: Deploy Grafana
+        run: |
+          kubectl apply -f k8s/monitoring/grafana-secret.yml
+          kubectl apply -f k8s/monitoring/grafana-configmap.yml
+          kubectl apply -f k8s/monitoring/grafana-pvc.yml
+          kubectl apply -f k8s/monitoring/grafana-deployment.yml
+          kubectl apply -f k8s/monitoring/grafana-service.yml
+
+      - name: Verify deployments
+        run: |
+          kubectl rollout status deployment/prometheus -n default --timeout=5m
+          kubectl rollout status deployment/grafana -n default --timeout=5m
+          kubectl get pods -l component=monitoring -n default
+
+      - name: Run smoke tests
+        run: |
+          sleep 10
+          PROMETHEUS_POD=$(kubectl get pod -l app=prometheus -o jsonpath="{.items[0].metadata.name}")
+          kubectl exec $PROMETHEUS_POD -- wget -q -O- http://localhost:9090/-/healthy | grep -q "Prometheus" || exit 1
+
+concurrency:
+  group: monitoring-${{ github.ref }}
+  cancel-in-progress: true

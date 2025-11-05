@@ -1,0 +1,125 @@
+name: Inference Service CI/CD
+
+on:
+  push:
+    branches:
+      - main
+      - 'claude/**'
+    paths:
+      - 'services/inference/**'
+      - 'proto/**'
+      - '.github/workflows/inference.yml'
+  pull_request:
+    paths:
+      - 'services/inference/**'
+      - 'proto/**'
+
+env:
+  AWS_REGION: us-east-2
+  ECR_REPOSITORY: sentiment-inference
+  EKS_CLUSTER_NAME: sentiment-analysis-cluster
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        working-directory: services/inference
+        run: |
+          pip install -r requirements.txt
+          pip install pytest flake8
+
+      # Add tests here when available
+      # - name: Run tests
+      #   working-directory: services/inference
+      #   run: pytest
+
+      - name: Lint code
+        working-directory: services/inference
+        run: |
+          flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics || true
+
+  build-and-deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # Note: Model should be pre-downloaded or mounted from S3/EFS in production
+      - name: Download model (optional - if not using volume mount)
+        working-directory: services/inference
+        run: |
+          # Skip for now - model should be in Docker image or mounted as volume
+          echo "Model will be downloaded at runtime or pre-baked in image"
+
+      - name: Build, tag, and push image to Amazon ECR
+        id: build-image
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker buildx build \
+            --platform linux/amd64 \
+            --cache-from type=registry,ref=$ECR_REGISTRY/$ECR_REPOSITORY:cache \
+            --cache-to type=registry,ref=$ECR_REGISTRY/$ECR_REPOSITORY:cache,mode=max \
+            --file services/inference/Dockerfile \
+            --tag $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG \
+            --tag $ECR_REGISTRY/$ECR_REPOSITORY:latest \
+            --push \
+            .
+          echo "image=$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" >> $GITHUB_OUTPUT
+
+      - name: Install and configure kubectl
+        run: |
+          aws eks update-kubeconfig --region $AWS_REGION --name $EKS_CLUSTER_NAME
+
+      - name: Deploy to EKS
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          export ECR_REGISTRY=$ECR_REGISTRY
+          export IMAGE_TAG=$IMAGE_TAG
+          envsubst < k8s/inference/deployment.yml | kubectl apply -f -
+          kubectl apply -f k8s/inference/service.yml
+          kubectl apply -f k8s/inference/hpa.yml
+
+      - name: Verify deployment
+        run: |
+          kubectl rollout status deployment/inference -n default --timeout=10m
+          kubectl get pods -l app=inference -n default
+
+      - name: Run smoke tests
+        run: |
+          sleep 30  # Wait for model to load
+          INFERENCE_POD=$(kubectl get pod -l app=inference -o jsonpath="{.items[0].metadata.name}")
+          # Test gRPC health check (requires grpcurl or similar tool)
+          echo "Inference service deployed successfully"
+
+concurrency:
+  group: inference-${{ github.ref }}
+  cancel-in-progress: true

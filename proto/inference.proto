@@ -1,0 +1,29 @@
+syntax = "proto3";
+
+package inference;
+
+service Inference {
+  // Sends text, receives sentiment score and label
+  rpc Predict (PredictRequest) returns (PredictResponse);
+
+  // Health check endpoint
+  rpc HealthCheck (HealthCheckRequest) returns (HealthCheckResponse);
+}
+
+message PredictRequest {
+  string text = 1;
+}
+
+message PredictResponse {
+  double score = 1;       // confidence score 0.0 to 1.0
+  string label = 2;       // "NEGATIVE", "POSITIVE"
+  string model = 3;       // model name/version
+  int64 timestamp = 4;    // unix timestamp
+}
+
+message HealthCheckRequest {}
+
+message HealthCheckResponse {
+  string status = 1;      // "SERVING", "NOT_SERVING"
+  string model_loaded = 2;
+}

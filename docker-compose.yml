@@ -1,0 +1,157 @@
+version: "3.8"
+
+services:
+  # Cache Service (Redis)
+  cache:
+    build:
+      context: .
+      dockerfile: services/cache/Dockerfile
+    container_name: cache
+    ports:
+      - "6379:6379"
+    networks:
+      - app-network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+  # Inference Service
+  inference:
+    build:
+      context: .
+      dockerfile: services/inference/Dockerfile
+    container_name: inference
+    ports:
+      - "50051:50051"  # gRPC
+      - "8000:8000"    # Metrics
+    environment:
+      - SERVICE_PORT=50051
+      - METRICS_PORT=8000
+      - USE_FP16=false  # Disable for CPU
+      - MAX_WORKERS=4
+    networks:
+      - app-network
+    healthcheck:
+      test: ["CMD", "python", "-c", "import grpc; import inference_pb2_grpc as pb2_grpc; import inference_pb2 as pb2; channel = grpc.insecure_channel('localhost:50051'); stub = pb2_grpc.InferenceStub(channel); response = stub.HealthCheck(pb2.HealthCheckRequest()); exit(0 if response.status == 'SERVING' else 1)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    restart: unless-stopped
+
+  # API Gateway
+  api-gateway:
+    build:
+      context: .
+      dockerfile: services/api-gateway/Dockerfile
+    container_name: api-gateway
+    ports:
+      - "3001:3001"
+    environment:
+      - PORT=3001
+      - NODE_ENV=development
+      - LOG_LEVEL=debug
+      - INFERENCE_ADDR=inference:50051
+      - REDIS_URL=redis://cache:6379
+      - CACHE_TTL=3600
+      - RATE_LIMIT=1000
+      - CORS_ORIGIN=*
+    depends_on:
+      cache:
+        condition: service_healthy
+      inference:
+        condition: service_healthy
+    networks:
+      - app-network
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://localhost:3001/health', (r) => process.exit(r.statusCode === 200 ? 0 : 1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+
+  # Frontend
+  frontend:
+    build:
+      context: .
+      dockerfile: services/frontend/Dockerfile
+    container_name: frontend
+    ports:
+      - "8080:80"
+    depends_on:
+      - api-gateway
+    networks:
+      - app-network
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost/"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    restart: unless-stopped
+
+  # Prometheus
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./services/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml
+      - ./services/monitoring/prometheus-rules.yml:/etc/prometheus/rules/alerts.yml
+      - prometheus-data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--storage.tsdb.retention.time=7d'
+      - '--web.enable-lifecycle'
+    networks:
+      - app-network
+    depends_on:
+      - api-gateway
+      - inference
+    restart: unless-stopped
+
+  # Grafana
+  grafana:
+    image: grafana/grafana:latest
+    container_name: grafana
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=admin123
+      - GF_USERS_ALLOW_SIGN_UP=false
+    volumes:
+      - ./services/monitoring/grafana-datasource.yml:/etc/grafana/provisioning/datasources/datasource.yml
+      - grafana-data:/var/lib/grafana
+    networks:
+      - app-network
+    depends_on:
+      - prometheus
+    restart: unless-stopped
+
+  # Redis Exporter (optional - for Redis metrics)
+  redis-exporter:
+    image: oliver006/redis_exporter:latest
+    container_name: redis-exporter
+    ports:
+      - "9121:9121"
+    environment:
+      - REDIS_ADDR=cache:6379
+    networks:
+      - app-network
+    depends_on:
+      - cache
+    restart: unless-stopped
+
+networks:
+  app-network:
+    driver: bridge
+
+volumes:
+  prometheus-data:
+  grafana-data:
